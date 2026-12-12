@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-12
+
+### Added
+
+- OpenCode v2 session history. Search reads prompts, replies and tool
+  arguments from `session_v2` and falls back to the v1 tables for sessions
+  that were never migrated. Thanks to @rafalschmidt97 (#3).
+
 ## [1.4.0] - 2026-11-27
 
 ### Added
@@ -154,6 +162,7 @@ All notable changes to this project are documented here. The format follows
 - Diagnostics overlay (`Ctrl+D`) covering dependency versions, index state,
   session counts and Claude Code's `cleanupPeriodDays`, with a one-key fix.
 
+[1.5.0]: https://github.com/hxreborn/herdr-transcripts/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/hxreborn/herdr-transcripts/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/hxreborn/herdr-transcripts/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/hxreborn/herdr-transcripts/compare/v1.3.0...v1.3.1
