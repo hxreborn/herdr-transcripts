@@ -950,6 +950,66 @@ def opencode_tests():
           plan.strip().endswith(f"opencode --session {sid}"), plan)
 
 
+def opencode_v2_tests():
+    print("opencode v2")
+    import sqlite3
+    sb = harness.sandbox("opencode-v2")
+    sid, cwd = sb.opencode[0]
+    path = os.path.join(sb.root, ".local", "share", "opencode", "opencode.db")
+    with sqlite3.connect(path) as db:
+        legacy_sid, _ = harness.fixtures.write_opencode(db, sb.root, 20, harness.fixtures.OPENCODE[0])
+        db.executescript("""
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_updated INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT
+            );
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT);
+        """)
+        db.executemany("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)", [
+            (sid, None, "Migrated v2 transcript", cwd, 1000),
+            ("child-v2", sid, "Child v2 transcript", cwd, 2000),
+        ])
+        messages = [
+            ("user", "user", 1, {"text": "retry the migrated uploader"}),
+            ("synthetic", "synthetic", 2, {"text": "synthetic-v2-noise"}),
+            ("split", "assistant", 3, {"content": []}),
+            ("inline", "assistant", 4, {"content": [{"type": "text", "text": "inline-v2-answer"}]}),
+        ]
+        db.executemany("INSERT INTO session_message VALUES (?, ?, ?, ?, ?)", [
+            (mid, sid, kind, seq, json.dumps(data)) for mid, kind, seq, data in messages
+        ])
+        parts = [
+            {"type": "reasoning", "text": "reasoning-v2-noise"},
+            {"type": "text", "text": "split-v2-answer"},
+            {"type": "tool", "name": "read",
+             "state": {"input": {"filePath": "uploader.py"}, "content": ["tool-v2-noise"]}},
+        ]
+        db.executemany("INSERT INTO session_part VALUES ('split', ?, ?, ?)", [
+            (sid, ordinal, json.dumps(data)) for ordinal, data in enumerate(parts)
+        ])
+
+    done = subprocess.run([harness.PLUGIN + "/transcripts", "list"], env=sb.env(),
+                          capture_output=True, check=True, text=True)
+    rows = done.stdout.split("\0")
+    v2_rows = [row for row in rows if row.endswith("\topencode:" + sid)]
+    check("a migrated OpenCode session appears once with its v2 title",
+          len(v2_rows) == 1 and "Migrated v2 transcript" in v2_rows[0])
+    check("a v1-only OpenCode session still appears in a mixed database",
+          any(row.endswith("\topencode:" + legacy_sid) for row in rows))
+    check("a v2 child never appears in search", not any("child-v2" in row for row in rows))
+    row = "".join(v2_rows)
+    check("v2 search includes user text and both assistant message layouts",
+          all(value in row for value in ("retry the migrated uploader", "split-v2-answer", "inline-v2-answer")))
+    check("v2 search excludes synthetic text, reasoning, and tool output",
+          not any(value in row for value in ("synthetic-v2-noise", "reasoning-v2-noise", "tool-v2-noise")))
+    with open(os.path.join(sb.root, ".cache", "herdr-transcripts", "search", "opencode:" + sid)) as fh:
+        check("v2 tool arguments are searchable in tools scope", "read uploader.py" in fh.read())
+    check("a v2 session resumes with the existing OpenCode command",
+          dry_resume(sb, cwd, "opencode:" + sid).endswith(f"opencode --session {sid}"))
+
+
 def droid_tests():
     print("droid")
     sb = harness.sandbox("droid")
@@ -1193,6 +1253,7 @@ def main():
     search_cache_tests()
     codex_tests()
     opencode_tests()
+    opencode_v2_tests()
     gemini_tests()
     qwen_tests()
     kimi_tests()
