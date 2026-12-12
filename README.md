@@ -38,6 +38,8 @@ From a checkout, run `./transcripts` to use the same picker in your terminal.
 [Devin CLI](https://devin.ai/cli) and
 [Antigravity CLI](https://antigravity.google/docs/cli).
 
+OpenCode search supports both v1 and v2 SQLite session stores.
+
 `Ctrl+X` toggles each agent's own skip-permissions flag, `--yolo`,
 `--allow-all-tools` or `--auto high` as the agent spells it. `Ctrl+D` shows
 where each agent's transcripts are read from and the exact resume command.

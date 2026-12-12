@@ -15,6 +15,7 @@ import time
 import tty
 import unicodedata
 from collections import Counter, deque
+from contextlib import closing
 
 HOME = os.path.expanduser("~")
 CLAUDE_HOME = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
@@ -640,57 +641,115 @@ def parse_codex(path):
     return make_entry(title, cwd, branch, prompts, replies, tools, turns, files)
 
 
+def opencode_tables(db):
+    return {name for name, in db.execute("select name from sqlite_master where type = 'table'")}
+
+
+def opencode_sizes(db, tables):
+    import sqlite3
+    sizes = Counter()
+    length = "octet_length(data)" if sqlite3.sqlite_version_info >= (3, 43) else "length(cast(data as blob))"
+    for table in tables:
+        sizes.update(dict(db.execute(f"select session_id, sum({length}) from {table} group by session_id")))
+    return sizes
+
+
 def opencode_scan(provider, spec):
+    import sqlite3
     path = os.path.join(spec["root"], "opencode.db")
-    try:
-        db = readonly_db(path)
-        import sqlite3
-        length = "octet_length(data)" if sqlite3.sqlite_version_info >= (3, 43) else "length(cast(data as blob))"
-        sizes = dict(db.execute(f"select session_id, sum({length}) from part group by session_id"))
-        sessions = db.execute("select id, time_updated from session where parent_id is null").fetchall()
-        db.close()
-    except Exception:
-        return []
     found = []
-    for sid, updated in sessions:
-        size = sizes.get(sid) or 0
-        found.append((updated / 1000, size, f"{provider}:{sid}", f"{path}/{sid}",
-                      f"{INDEX_VERSION}:{updated}:{size}"))
+    try:
+        with closing(readonly_db(path)) as db:
+            db.execute("begin")
+            tables = opencode_tables(db)
+            has_v2 = "session_v2" in tables
+            sources = []
+            if has_v2:
+                v2_tables = [name for name in ("session_message", "session_part") if name in tables]
+                sources.append(("session_v2", v2_tables, "", ":v2"))
+            if "session" in tables:
+                exclude = "and not exists (select 1 from session_v2 where id = s.id)" if has_v2 else ""
+                sources.append(("session", ["part"], exclude, ""))
+            for table, content_tables, exclude, schema in sources:
+                sizes = opencode_sizes(db, content_tables)
+                for sid, updated in db.execute(
+                        f"select id, time_updated from {table} s where parent_id is null {exclude}"):
+                    size = sizes[sid]
+                    found.append((updated / 1000, size, f"{provider}:{sid}", f"{path}/{sid}",
+                                  f"{INDEX_VERSION}:{updated}:{size}{schema}"))
+    except sqlite3.Error:
+        return []
     return found
+
+
+def opencode_v1_parts(db, sid):
+    for message, data in db.execute(
+            "select m.data, p.data from part p join message m on m.id = p.message_id"
+            " where p.session_id = ? order by m.time_created, p.time_created, p.id", (sid,)):
+        if data.startswith(('{"type":"tool"', '{"type":"text"')):
+            yield '"role":"user"' in message, json.loads(data)
+
+
+def opencode_v2_parts(db, sid, tables):
+    if "session_part" in tables:
+        # Current databases store assistant content in separate rows. Earlier v2
+        # databases kept the same content inline in the message.
+        query = ("select m.type, case when p.data is null then m.data end, p.data"
+                 " from session_message m left join session_part p"
+                 " on p.session_id = m.session_id and p.message_id = m.id and m.type = 'assistant'"
+                 " where m.session_id = ? and m.type in ('user', 'assistant') order by m.seq, p.ordinal")
+    else:
+        query = ("select type, data, null from session_message"
+                 " where session_id = ? and type in ('user', 'assistant') order by seq")
+    for role, message, part in db.execute(query, (sid,)):
+        if part is not None:
+            yield False, json.loads(part)
+        else:
+            data = json.loads(message)
+            if role == "user":
+                yield True, {"type": "text", "text": data.get("text")}
+            else:
+                for content in data.get("content") or []:
+                    yield False, content
 
 
 def parse_opencode(path):
     db_path, _, sid = path.rpartition("/")
+    with closing(readonly_db(db_path)) as db:
+        db.execute("begin")
+        tables = opencode_tables(db)
+        if "session_v2" in tables:
+            row = db.execute("select title, directory from session_v2 where id = ?", (sid,)).fetchone()
+            if row:
+                return opencode_entry(*row, opencode_v2_parts(db, sid, tables))
+        title, cwd = db.execute("select title, directory from session where id = ?", (sid,)).fetchone()
+        return opencode_entry(title, cwd, opencode_v1_parts(db, sid))
+
+
+def opencode_entry(title, cwd, parts):
     prompts, replies, tools, files = [], [], [], []
     turns = deque(maxlen=CAP_TURNS)
     total = args_total = 0
-    db = readonly_db(db_path)
-    title, cwd = db.execute("select title, directory from session where id = ?", (sid,)).fetchone()
-    for message, data in db.execute(
-            "select m.data, p.data from part p join message m on m.id = p.message_id"
-            " where p.session_id = ? order by m.time_created, p.time_created, p.id", (sid,)):
-        if data.startswith('{"type":"tool"'):
+    for is_user, part in parts:
+        if part.get("type") == "tool":
             if args_total >= CAP_TEXT:
                 continue
-            part = json.loads(data)
-            files += tool_files((part.get("state") or {}).get("input"))
-            text = tool_args((part.get("state") or {}).get("input"), part.get("tool") or "").strip()
+            given = (part.get("state") or {}).get("input")
+            files += tool_files(given)
+            text = tool_args(given, part.get("tool") or part.get("name") or "").strip()
             if text:
                 tools.append(normalize(text, 300))
                 args_total += min(len(text), 300)
             continue
-        if not data.startswith('{"type":"text"'):
+        if part.get("type") != "text":
             continue
-        part = json.loads(data)
         text = (part.get("text") or "").strip()
         if part.get("synthetic") or not text or text.startswith(METADATA):
             continue
-        is_user = '"role":"user"' in message
         turns.append(["you" if is_user else "opencode", normalize(text, CAP_TURN_CHARS)])
         if total < CAP_CONVERSATION_TEXT:
             (prompts if is_user else replies).append(normalize(text, 1000))
             total += min(len(text), 1000)
-    db.close()
     return make_entry(title, cwd, "", prompts, replies, tools, turns, files)
 
 
